@@ -8,6 +8,7 @@ from flask import Flask, jsonify
 from app.config import get_config
 from app.database import init_db, close_db
 from app.routes.health import health_bp
+from app.routes.device import device_bp
 from app.routes.students import students_bp
 from app.routes.sessions import sessions_bp
 from app.routes.attendance import attendance_bp
@@ -92,6 +93,7 @@ def create_app(config_name: Optional[str] = None) -> Flask:
     app.register_blueprint(views_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(health_bp, url_prefix="/api")
+    app.register_blueprint(device_bp, url_prefix="/api")
     app.register_blueprint(students_bp, url_prefix="/api")
     app.register_blueprint(sessions_bp, url_prefix="/api")
     app.register_blueprint(attendance_bp, url_prefix="/api")

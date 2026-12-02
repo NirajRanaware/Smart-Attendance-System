@@ -8,9 +8,14 @@ Provides endpoints for:
 import re
 import sqlite3
 from datetime import datetime, timezone
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify, current_app, g
 from app.database import get_db
-from app.auth import login_required, scan_auth_required
+from app.auth import (
+    login_required,
+    scan_auth_required,
+    get_client_identifier,
+    check_and_record_scan_rate_limit,
+)
 from app.time_utils import is_session_expired
 
 attendance_bp = Blueprint("attendance", __name__)
@@ -80,6 +85,23 @@ def process_scan():
     prevents duplicate attendance, and records the attendance in SQLite.
     Employs BEGIN IMMEDIATE transaction safety to serialize session checks and inserts.
     """
+    # 0. Rate limit authenticated scan requests (allows normal consecutive student scans, blocks floods)
+    if getattr(g, "is_device_authenticated", False):
+        rate_key = f"device:{g.authenticated_device}"
+    else:
+        rate_key = f"ip:{get_client_identifier()}"
+
+    allowed, rate_msg, retry_after = check_and_record_scan_rate_limit(rate_key)
+    if not allowed:
+        resp = jsonify({
+            "success": False,
+            "error": "Too Many Requests",
+            "message": rate_msg,
+            "scan_result": "RATE_LIMITED"
+        })
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
     # 1. Validate request format
     if not request.is_json:
         return jsonify({
@@ -107,6 +129,20 @@ def process_scan():
     
     card_uid = payload["card_uid"].strip().upper()
     source = payload["source"].strip()
+
+    # 2b. Verify device identity matches payload source for hardware device requests
+    if getattr(g, "is_device_authenticated", False):
+        authenticated_device = getattr(g, "authenticated_device", None)
+        if not authenticated_device or source != authenticated_device:
+            current_app.logger.warning(
+                f"Device source mismatch on /api/scans: authenticated='{authenticated_device}', payload_source='{source}'"
+            )
+            return jsonify({
+                "success": False,
+                "error": "Forbidden",
+                "message": "Payload 'source' does not match the authenticated device identifier.",
+                "scan_result": "DEVICE_SOURCE_MISMATCH"
+            }), 403
     
     db = None
     try:

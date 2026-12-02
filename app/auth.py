@@ -17,6 +17,7 @@ from flask import (
     Flask,
     current_app,
     g,
+    has_app_context,
     jsonify,
     redirect,
     request,
@@ -26,11 +27,17 @@ from flask import (
 from werkzeug.security import check_password_hash, generate_password_hash
 from app.database import get_db
 
-# Thread-safe in-memory tracking of failed login attempts: {key: [timestamp, ...]}
+# Thread-safe in-memory tracking of failed login attempts, failed device auth attempts, and scan rates
 _rate_limit_lock = threading.Lock()
 _failed_attempts: dict[str, list[float]] = {}
+_failed_device_attempts: dict[str, list[float]] = {}
+_scan_requests: dict[str, list[float]] = {}
 RATE_LIMIT_WINDOW_SECONDS = 300  # 5 minutes
 MAX_FAILED_ATTEMPTS = 5
+DEVICE_AUTH_RATE_LIMIT_WINDOW_SECONDS = 300  # 5 minutes
+DEVICE_AUTH_MAX_FAILED_ATTEMPTS = 10
+SCAN_RATE_LIMIT_WINDOW_SECONDS = 60  # 1 minute
+SCAN_RATE_LIMIT_MAX_REQUESTS = 120
 
 
 def hash_password(password: str) -> str:
@@ -122,6 +129,104 @@ def clear_all_rate_limits() -> None:
     """Resets all rate limiting records across all identifiers (thread-safe, used in tests)."""
     with _rate_limit_lock:
         _failed_attempts.clear()
+        _failed_device_attempts.clear()
+        _scan_requests.clear()
+
+
+def _scope_rate_limit_key(identifier: str) -> str:
+    """
+    Scopes a rate-limit bucket key to the active application database path when
+    inside a Flask app context so isolated tests do not share rate-limit state.
+    """
+    if has_app_context():
+        db_scope = str(current_app.config.get("DATABASE_PATH", ""))
+        return f"{db_scope}::{identifier}"
+    return identifier
+
+
+def _get_rate_limit_int(config_key: str, default_value: int) -> int:
+    if has_app_context():
+        val = current_app.config.get(config_key, default_value)
+        try:
+            return max(1, int(val))
+        except (TypeError, ValueError):
+            return default_value
+    return default_value
+
+
+def check_device_auth_rate_limit(identifier: str) -> tuple[bool, str, int]:
+    """
+    Checks if the client IP has exceeded maximum failed device authentication attempts.
+    Returns (allowed: bool, message: str, retry_after_seconds: int).
+    """
+    window = _get_rate_limit_int("DEVICE_AUTH_RATE_LIMIT_WINDOW_SECONDS", DEVICE_AUTH_RATE_LIMIT_WINDOW_SECONDS)
+    max_attempts = _get_rate_limit_int("DEVICE_AUTH_MAX_FAILED_ATTEMPTS", DEVICE_AUTH_MAX_FAILED_ATTEMPTS)
+    scoped_key = _scope_rate_limit_key(f"dev_auth:{identifier}")
+    now = time.time()
+    cutoff = now - window
+
+    with _rate_limit_lock:
+        attempts = _failed_device_attempts.get(scoped_key, [])
+        recent_attempts = [t for t in attempts if t > cutoff]
+        if recent_attempts:
+            _failed_device_attempts[scoped_key] = recent_attempts
+        else:
+            _failed_device_attempts.pop(scoped_key, None)
+
+        if len(recent_attempts) >= max_attempts:
+            retry_after = max(1, int((recent_attempts[0] + window) - now))
+            wait_min = max(1, (retry_after + 59) // 60)
+            return (
+                False,
+                f"Too many failed device authentication attempts. Please wait {wait_min} minute(s) before trying again.",
+                retry_after,
+            )
+
+    return True, "", 0
+
+
+def record_failed_device_auth(identifier: str) -> None:
+    """Records a failed hardware device authentication attempt (thread-safe)."""
+    scoped_key = _scope_rate_limit_key(f"dev_auth:{identifier}")
+    now = time.time()
+    with _rate_limit_lock:
+        _failed_device_attempts.setdefault(scoped_key, []).append(now)
+
+
+def reset_failed_device_auth(identifier: str) -> None:
+    """Clears failed device authentication records upon valid authentication (thread-safe)."""
+    scoped_key = _scope_rate_limit_key(f"dev_auth:{identifier}")
+    with _rate_limit_lock:
+        _failed_device_attempts.pop(scoped_key, None)
+
+
+def check_and_record_scan_rate_limit(identifier: str) -> tuple[bool, str, int]:
+    """
+    Sliding-window rate limiter for authenticated POST /api/scans and device status requests.
+    Designed to allow normal consecutive classroom scans while blocking request floods.
+    Returns (allowed: bool, message: str, retry_after_seconds: int).
+    """
+    window = _get_rate_limit_int("SCAN_RATE_LIMIT_WINDOW_SECONDS", SCAN_RATE_LIMIT_WINDOW_SECONDS)
+    max_requests = _get_rate_limit_int("SCAN_RATE_LIMIT_MAX_REQUESTS", SCAN_RATE_LIMIT_MAX_REQUESTS)
+    scoped_key = _scope_rate_limit_key(f"scan:{identifier}")
+    now = time.time()
+    cutoff = now - window
+
+    with _rate_limit_lock:
+        timestamps = _scan_requests.get(scoped_key, [])
+        recent = [t for t in timestamps if t > cutoff]
+        if len(recent) >= max_requests:
+            _scan_requests[scoped_key] = recent
+            retry_after = max(1, int((recent[0] + window) - now))
+            return (
+                False,
+                f"Too many scan requests. Please wait {retry_after} second(s) before trying again.",
+                retry_after,
+            )
+        recent.append(now)
+        _scan_requests[scoped_key] = recent
+
+    return True, "", 0
 
 
 def is_safe_url(target: str) -> bool:
@@ -192,6 +297,88 @@ def validate_device_credentials(device_id: str, api_key: str) -> tuple[bool, str
         return False, "Invalid device API key."
 
     return True, ""
+
+
+DEVICE_ALLOWED_ENDPOINTS = {
+    ("/api/scans", "POST"),
+    ("/api/device/status", "GET"),
+}
+
+
+def authenticate_device_request():
+    """
+    Shared hardware device authentication pipeline for allowed device endpoints.
+    Enforces device auth rate limiting, header presence/non-emptiness, and
+    constant-time API key verification. Sets g.authenticated_device and
+    g.is_device_authenticated on success.
+
+    Returns None on success, or a Flask (response, status_code) tuple on failure.
+    """
+    client_id = get_client_identifier()
+    allowed, rate_msg, retry_after = check_device_auth_rate_limit(client_id)
+    if not allowed:
+        resp = jsonify({
+            "success": False,
+            "error": "Too Many Requests",
+            "message": rate_msg,
+            "scan_result": "RATE_LIMITED",
+        })
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp, 429
+
+    has_device_id = "X-Device-Id" in request.headers
+    has_api_key = "X-API-Key" in request.headers
+
+    if not has_device_id or not has_api_key:
+        record_failed_device_auth(client_id)
+        return jsonify({
+            "success": False,
+            "error": "Unauthorized",
+            "message": "Incomplete device credentials: both X-Device-Id and X-API-Key are required.",
+        }), 401
+
+    dev_id = request.headers.get("X-Device-Id", "").strip()
+    dev_key = request.headers.get("X-API-Key", "").strip()
+    if not dev_id or not dev_key:
+        record_failed_device_auth(client_id)
+        return jsonify({
+            "success": False,
+            "error": "Unauthorized",
+            "message": "Device credentials cannot be empty or whitespace-only.",
+        }), 401
+
+    is_valid, err_msg = validate_device_credentials(dev_id, dev_key)
+    if not is_valid:
+        record_failed_device_auth(client_id)
+        return jsonify({
+            "success": False,
+            "error": "Unauthorized",
+            "message": err_msg,
+        }), 401
+
+    reset_failed_device_auth(client_id)
+    g.authenticated_device = dev_id
+    g.is_device_authenticated = True
+    return None
+
+
+def device_auth_required(view_func):
+    """
+    Strict hardware-device-only authentication decorator (e.g. GET /api/device/status).
+    Never accepts browser administrator sessions, CSRF bypasses, or LOGIN_DISABLED.
+    """
+    @wraps(view_func)
+    def decorated_view(*args, **kwargs):
+        if getattr(g, "is_device_authenticated", False) and getattr(g, "authenticated_device", None):
+            return view_func(*args, **kwargs)
+
+        err_response = authenticate_device_request()
+        if err_response is not None:
+            return err_response
+
+        return view_func(*args, **kwargs)
+
+    return decorated_view
 
 
 def scan_auth_required(view_func):
@@ -290,54 +477,24 @@ def init_security_extensions(app: Flask) -> None:
     # 2. Before-request hardware device authentication and CSRF protection middleware
     @app.before_request
     def verify_device_and_csrf():
-        # Safe HTTP methods do not change state
-        if request.method in ("GET", "HEAD", "OPTIONS", "TRACE"):
-            return None
-
         # Check for hardware device authentication headers
         has_device_id = "X-Device-Id" in request.headers
         has_api_key = "X-API-Key" in request.headers
 
         if has_device_id or has_api_key:
             # Device authentication attempted: enforce strict endpoint and method restriction
-            if request.path != "/api/scans" or request.method != "POST":
+            if (request.path, request.method) not in DEVICE_ALLOWED_ENDPOINTS:
                 return jsonify({
                     "success": False,
                     "error": "Forbidden",
-                    "message": "Device authentication is strictly restricted to POST /api/scans."
+                    "message": "Device authentication is strictly restricted to POST /api/scans and GET /api/device/status."
                 }), 403
 
-            # Enforce presence of both non-empty headers
-            if not has_device_id or not has_api_key:
-                return jsonify({
-                    "success": False,
-                    "error": "Unauthorized",
-                    "message": "Incomplete device credentials: both X-Device-Id and X-API-Key are required."
-                }), 401
+            # Validate credentials and exempt authenticated device requests from CSRF
+            return authenticate_device_request()
 
-            dev_id = request.headers.get("X-Device-Id", "").strip()
-            dev_key = request.headers.get("X-API-Key", "").strip()
-            if not dev_id or not dev_key:
-                return jsonify({
-                    "success": False,
-                    "error": "Unauthorized",
-                    "message": "Device credentials cannot be empty or whitespace-only."
-                }), 401
-
-            # Validate device credentials strictly against configured keys (constant-time check)
-            is_valid, err_msg = validate_device_credentials(dev_id, dev_key)
-            if not is_valid:
-                # Fails closed with 401; NEVER falls back to admin session
-                return jsonify({
-                    "success": False,
-                    "error": "Unauthorized",
-                    "message": err_msg
-                }), 401
-
-            # Successfully authenticated device for POST /api/scans
-            g.authenticated_device = dev_id
-            g.is_device_authenticated = True
-            # Authenticated device request to POST /api/scans is exempt from CSRF
+        # Safe HTTP methods without device headers do not require CSRF verification
+        if request.method in ("GET", "HEAD", "OPTIONS", "TRACE"):
             return None
 
         # ----------------------------------------------------------------------

@@ -8,6 +8,8 @@ from datetime import timedelta
 import json
 import os
 import re
+from typing import Optional
+from dotenv import load_dotenv
 
 # Root directory of the project (c:\Users\niraj\Downloads\Smart-Attendance-System)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -16,6 +18,26 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATABASE_DIR = BASE_DIR / "database"
 BACKUP_DIR = BASE_DIR / "backups"
 CREDENTIALS_DIR = BASE_DIR / "credentials"
+
+
+def load_environment_file(env_path: Optional[Path] = None, override: bool = False) -> bool:
+    """
+    Loads environment variables from a .env file if present.
+    Uses override=False by default so explicit process environment variables
+    always take precedence over .env file entries.
+
+    :param env_path: Optional path to .env file (defaults to BASE_DIR / '.env').
+    :param override: Whether to overwrite already-set environment variables.
+    :return: True if a .env file was found and loaded, False otherwise.
+    """
+    target_path = Path(env_path) if env_path is not None else (BASE_DIR / ".env")
+    if not target_path.is_file():
+        return False
+    return bool(load_dotenv(dotenv_path=target_path, override=override))
+
+
+# Load local .env automatically on configuration import (never overrides OS env vars)
+load_environment_file()
 
 
 def validate_device_api_keys(keys_dict: dict) -> dict[str, str]:
@@ -163,6 +185,12 @@ class Config:
     # Hardware Device Authentication (Milestone 1)
     DEVICE_API_KEYS = load_device_api_keys()
 
+    # Hardware Device Rate Limiting (Stage 1.1)
+    DEVICE_AUTH_MAX_FAILED_ATTEMPTS = int(os.environ.get("DEVICE_AUTH_MAX_FAILED_ATTEMPTS", 10))
+    DEVICE_AUTH_RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("DEVICE_AUTH_RATE_LIMIT_WINDOW_SECONDS", 300))
+    SCAN_RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("SCAN_RATE_LIMIT_MAX_REQUESTS", 120))
+    SCAN_RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("SCAN_RATE_LIMIT_WINDOW_SECONDS", 60))
+
     # Google Sheets Integration (Phase 3)
     # Precedence: GOOGLE_SERVICE_ACCOUNT_FILE -> GOOGLE_APPLICATION_CREDENTIALS -> default
     GOOGLE_SERVICE_ACCOUNT_FILE = resolve_service_account_file()
@@ -240,14 +268,20 @@ def get_config(env_name=None):
     Returns the appropriate configuration class based on the environment name
     or the FLASK_ENV / APP_ENV environment variable.
     """
+    if not (isinstance(env_name, str) and env_name.lower() == "testing") and not os.environ.get("PYTEST_CURRENT_TEST"):
+        load_environment_file()
+
     if env_name is None:
         env_name = (os.environ.get("FLASK_ENV") or os.environ.get("APP_ENV") or "development").lower()
     
     if isinstance(env_name, str) and env_name.lower() == "production":
         ProductionConfig.validate_production_secret()
+        ProductionConfig.DEVICE_API_KEYS = load_device_api_keys()
         return ProductionConfig
 
-    # Refresh DevelopmentConfig.DATABASE_PATH from current environment at retrieval
+    # Refresh DevelopmentConfig.DATABASE_PATH and DEVICE_API_KEYS from current environment at retrieval
     DevelopmentConfig.DATABASE_PATH = resolve_development_database_path()
-        
-    return CONFIG_MAP.get(env_name, DevelopmentConfig)
+    config_class = CONFIG_MAP.get(env_name, DevelopmentConfig)
+    config_class.DEVICE_API_KEYS = load_device_api_keys()
+
+    return config_class

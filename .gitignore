@@ -51,4 +51,5 @@ build/
 
 # ESP32 firmware local configuration (contains private credentials)
 firmware/esp32_attendance_device/config.h
+firmware/esp32_attendance/secrets.h
 

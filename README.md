@@ -167,7 +167,9 @@ Expected output: `ALL DATABASE CHECKS PASSED SUCCESSFULLY!`.
 
 ## 6. Running the Application
 
-### Start the Flask Server
+> **Controlled Local Testing Notice:** The Flask built-in server launched by `run.py` is intended **only for controlled local / classroom-LAN hardware testing** and **must not** be used for production deployment. Production deployments require a WSGI server (e.g., Gunicorn/Waitress) behind a TLS/HTTPS reverse proxy.
+
+### Start the Flask Server (Localhost Only — Default)
 ```powershell
 .\.venv\Scripts\python.exe run.py
 ```
@@ -175,7 +177,31 @@ Expected output: `ALL DATABASE CHECKS PASSED SUCCESSFULLY!`.
 - **Server URL:** `http://127.0.0.1:5000`
 - **Host Binding:** `127.0.0.1` (port `5000`)
 
-### Verify Server Health
+### Start the Flask Server for Controlled ESP32 LAN Testing
+1. Copy `.env.example` to `.env` (`.env` is excluded from Git via `.gitignore`):
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+2. In `.env`, configure:
+   - `SERVER_HOST=0.0.0.0` and `SERVER_PORT=5000`
+   - `DEVICE_API_KEYS={"ESP32_ATTENDANCE_01": "<minimum-32-character-random-secret-key>"}`
+   - A strong random `SECRET_KEY`
+   *(Debug mode and the Werkzeug interactive debugger are **automatically disabled** whenever `SERVER_HOST` is non-loopback.)*
+3. Find your laptop's local IPv4 address on Windows:
+   ```powershell
+   ipconfig
+   ```
+   Look under your active **Wireless LAN adapter Wi-Fi** (or Ethernet adapter) for **`IPv4 Address`** (for example, `192.168.1.100`). Both your laptop and the ESP32 must be on the same 2.4 GHz Wi-Fi network, and Windows Defender Firewall must permit inbound TCP on port `5000` for your Private network profile.
+4. Start the backend:
+   ```powershell
+   .\.venv\Scripts\python.exe run.py
+   ```
+5. Verify LAN health from PowerShell (replace `<YOUR_IPV4>`):
+   ```powershell
+   Invoke-RestMethod -Uri "http://<YOUR_IPV4>:5000/api/health"
+   ```
+
+### Verify Server Health (Localhost)
 In a separate PowerShell window, check that the backend is responding and connected to SQLite:
 ```powershell
 Invoke-RestMethod -Uri "http://127.0.0.1:5000/api/health"
@@ -184,7 +210,8 @@ Invoke-RestMethod -Uri "http://127.0.0.1:5000/api/health"
 ```json
 {
   "database": "connected",
-  "status": "healthy"
+  "message": "Smart Attendance API is running",
+  "success": true
 }
 ```
 
